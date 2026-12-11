@@ -347,5 +347,10 @@ The complete Phase 1 pipeline was deployed and verified on an **AWS EC2 Ubuntu 2
 
 ---
 
+## 📱 Companion Android Mobile App
+- **Repository**: [`HIMpcgithub3000/pr_assistant_mobile_app`](https://github.com/HIMpcgithub3000/pr_assistant_mobile_app) (Kotlin + Jetpack Compose / Material 3 client connected to the EC2 backend at `http://16.178.136.239:8000/`)
+
+---
+
 ## 📄 License
 This project is licensed under the Apache 2.0 License.

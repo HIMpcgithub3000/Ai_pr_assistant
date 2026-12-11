@@ -88,9 +88,10 @@ class PRAnalysisProcessor:
                     "sample_diff",
                     "diff --git a/app.py b/app.py\n+def add(a, b):\n+    return a + b\n",
                 )
-                changed_files = job_data.get("changed_files", ["app.py"])
-                # Create a sample file for evidence validation in target_dir
+                changed_files = job_data.get("changed_files") or ["app.py"]
+                # Create sample file (including nested parent dirs) for evidence validation in target_dir
                 sample_file = os.path.join(target_dir, changed_files[0])
+                os.makedirs(os.path.dirname(sample_file), exist_ok=True)
                 with open(sample_file, "w", encoding="utf-8") as f:
                     f.write("def add(a, b):\n    return a + b\n")
 
@@ -285,6 +286,20 @@ class PRAnalysisProcessor:
                 "published": True,
                 "summary": summary_markdown,
             }
+
+        except Exception as exc:
+            await db.rollback()
+            await db.execute(
+                update(AnalysisRun)
+                .where(AnalysisRun.id == analysis_id)
+                .values(
+                    status="FAILED",
+                    summary=f"Analysis failed: {exc}",
+                    completed_at=datetime.now(UTC),
+                )
+            )
+            await db.commit()
+            raise
 
         finally:
             # Clean up ephemeral checkout

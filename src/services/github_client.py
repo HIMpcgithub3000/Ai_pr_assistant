@@ -130,6 +130,92 @@ class GitHubClient:
                 })
             return results
 
+    async def get_pull_request(self, repo_full_name: str, pr_number: int) -> dict[str, Any] | None:
+        """Fetches live metadata (head/base SHA, clone URL) for a single pull request."""
+        if not self.token and not self.app_id:
+            return None
+        headers = await self.get_headers()
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}",
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                return None
+            p = resp.json()
+            return {
+                "number": p.get("number"),
+                "title": p.get("title"),
+                "state": p.get("state"),
+                "head_sha": p.get("head", {}).get("sha"),
+                "base_sha": p.get("base", {}).get("sha"),
+                "clone_url": p.get("base", {}).get("repo", {}).get("clone_url")
+                or f"https://github.com/{repo_full_name}.git",
+            }
+
+    async def ensure_webhook(
+        self,
+        repo_full_name: str,
+        webhook_url: str,
+        secret: str,
+    ) -> dict[str, Any]:
+        """Creates or updates the GitHub pull_request webhook for a connected repository."""
+        if not self.token and not self.app_id:
+            return {"status": "skipped", "reason": "no_credentials"}
+        headers = await self.get_headers()
+        base_hooks_url = f"https://api.github.com/repos/{repo_full_name}/hooks"
+        payload = {
+            "active": True,
+            "events": [
+                "pull_request",
+                "pull_request_review",
+                "pull_request_review_comment",
+                "merge_group",
+                "push",
+            ],
+            "config": {
+                "url": webhook_url,
+                "content_type": "json",
+                "secret": secret,
+                "insecure_ssl": "0",
+            },
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(base_hooks_url, headers=headers, timeout=10.0)
+                if resp.status_code == 200:
+                    hooks = resp.json()
+                    target_hook = next(
+                        (
+                            h for h in hooks
+                            if "/webhook/github" in (h.get("config", {}).get("url") or "")
+                        ),
+                        None,
+                    )
+                    if target_hook:
+                        if target_hook.get("config", {}).get("url") == webhook_url and target_hook.get("active"):
+                            return {"status": "active", "hook_id": target_hook.get("id")}
+                        upd = await client.patch(
+                            f"{base_hooks_url}/{target_hook['id']}",
+                            headers=headers,
+                            json=payload,
+                            timeout=10.0,
+                        )
+                        if upd.status_code in (200, 201):
+                            return {"status": "updated", "hook_id": target_hook.get("id")}
+                create_resp = await client.post(
+                    base_hooks_url,
+                    headers=headers,
+                    json={"name": "web", **payload},
+                    timeout=10.0,
+                )
+                if create_resp.status_code in (200, 201):
+                    return {"status": "created", "hook_id": create_resp.json().get("id")}
+                return {"status": "unmanaged", "code": create_resp.status_code}
+        except Exception as exc:
+            return {"status": "error", "reason": str(exc)}
+
     async def post_check_run(
         self,
         repo_owner_name: str,

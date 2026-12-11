@@ -53,3 +53,30 @@ async def test_full_e2e_pr_pipeline():
         assert run_data["is_fresh"] is True
         assert len(run_data["test_evidence"]) > 0
         assert run_data["test_evidence"][0]["passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_trigger_nested_changed_files_does_not_crash():
+    """Ensures nested fallback paths like components/Header.tsx create parent dirs instead of raising FileNotFoundError."""
+    from src.api.main import sha_service
+
+    await init_db()
+    sha_service.redis_client = None
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/trigger",
+            json={
+                "repository_id": "test/nested_path",
+                "pr_number": 9,
+                "base_sha": "0000000000000000000000000000000000000000",
+                "head_sha": "1111111111111111111111111111111111111111",
+                "priority": "P2",
+                "sample_diff": "diff --git a/components/Header.tsx b/components/Header.tsx\n+const x = 1;\n",
+                "changed_files": ["components/Header.tsx"],
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "COMPLETED"

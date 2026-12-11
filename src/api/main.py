@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -210,6 +211,43 @@ async def list_github_repositories(db: AsyncSession = Depends(get_db_session)):
             "last_run_at": stats["last_run_at"] if stats else None,
             "latest_run": latest_run,
         })
+
+    # Include custom or enrolled repositories from DB that might not be in the direct GitHub user repos
+    known_full_names = {r["full_name"] for r in repos}
+    for repo_full_name, stats in run_stats.items():
+        if repo_full_name not in known_full_names and "/" in repo_full_name:
+            parts = repo_full_name.split("/", 1)
+            last_run_stmt = (
+                select(AnalysisRun)
+                .where(AnalysisRun.repository_id == repo_full_name)
+                .order_by(AnalysisRun.created_at.desc())
+                .limit(1)
+            )
+            lr_res = await db.execute(last_run_stmt)
+            lr = lr_res.scalar_one_or_none()
+            latest_run = None
+            if lr:
+                latest_run = {
+                    "id": lr.id,
+                    "status": lr.status,
+                    "pr_number": lr.pr_number,
+                    "head_sha": lr.head_sha[:8] if lr.head_sha else "",
+                    "priority": lr.priority,
+                }
+            enriched.append({
+                "id": abs(hash(repo_full_name)) % 10000000,
+                "name": parts[1],
+                "full_name": repo_full_name,
+                "owner": parts[0],
+                "private": False,
+                "html_url": f"https://github.com/{repo_full_name}",
+                "description": f"Custom enrolled repository ({repo_full_name})",
+                "default_branch": "main",
+                "is_connected": True,
+                "total_runs": stats["total_runs"],
+                "last_run_at": stats["last_run_at"],
+                "latest_run": latest_run,
+            })
         
     # Sort: Connected repositories appear first, then alphabetically
     enriched.sort(key=lambda x: (0 if x["is_connected"] else 1, x.get("name", "").lower()))
@@ -218,6 +256,59 @@ async def list_github_repositories(db: AsyncSession = Depends(get_db_session)):
         "total_count": len(enriched),
         "connected_count": sum(1 for x in enriched if x["is_connected"]),
         "repositories": enriched,
+    }
+
+
+class EnrollRepoRequest(BaseModel):
+    repository_id: str
+    target_branch: str = "main"
+
+
+@app.post("/api/v1/repos/connect")
+async def connect_repository(
+    req: EnrollRepoRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Enrolls any repository into AI PR Assistant for continuous monitoring."""
+    repo_id = req.repository_id.strip()
+    if "/" not in repo_id:
+        raise HTTPException(status_code=400, detail="Repository must be in format 'owner/repo'")
+
+    stmt = select(AnalysisRun).where(AnalysisRun.repository_id == repo_id).limit(1)
+    res = await db.execute(stmt)
+    existing = res.scalar_one_or_none()
+    if not existing:
+        run = AnalysisRun(
+            id=str(uuid.uuid4()),
+            repository_id=repo_id,
+            pr_number=1,
+            base_sha="0000000000000000000000000000000000000000",
+            head_sha="0000000000000000000000000000000000000000",
+            priority="P2",
+            status="COMPLETED",
+            summary=f"Repository {repo_id} connected and enrolled for active PR monitoring.",
+            is_fresh=True,
+        )
+        db.add(run)
+        await db.commit()
+
+    # Best-effort webhook sync when accessed over a public endpoint
+    base_url = str(request.base_url).rstrip("/")
+    webhook_result = {"status": "skipped"}
+    if not any(host in base_url for host in ("localhost", "127.0.0.1", "http://test")):
+        webhook_result = await github_client.ensure_webhook(
+            repo_id,
+            webhook_url=f"{base_url}/webhook/github",
+            secret=settings.GITHUB_WEBHOOK_SECRET,
+        )
+
+    return {
+        "status": "connected",
+        "repository_id": repo_id,
+        "is_connected": True,
+        "webhook": webhook_result,
+        "message": f"Repository {repo_id} connected successfully."
     }
 
 
@@ -241,7 +332,9 @@ async def update_github_token(req: TokenUpdateRequest):
     """Allows updating or rotating the GitHub token dynamically."""
     if not req.token.startswith("ghp_") and not req.token.startswith("github_pat_"):
         raise HTTPException(status_code=400, detail="Invalid token format. Must start with ghp_ or github_pat_")
+    settings.GITHUB_TOKEN = req.token
     github_client.token = req.token
+    processor.github_client.token = req.token
     info = await github_client.get_user_info()
     if not info.get("authenticated"):
         raise HTTPException(status_code=401, detail="Token rejected by GitHub API. Please check permissions.")
@@ -374,6 +467,7 @@ async def github_webhook_endpoint(
                 "pr_number": pr_number,
                 "base_sha": base_sha,
                 "head_sha": head_sha,
+                "live_head_sha": head_sha,
                 "clone_url": clone_url,
                 "priority": priority,
             }
@@ -458,12 +552,36 @@ async def trigger_run_endpoint(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Direct API endpoint to trigger a synchronous or test analysis run."""
+    resolved_base_sha = req.base_sha
+    resolved_head_sha = req.head_sha
+    resolved_clone_url = req.clone_url or ""
+    resolved_live_head = req.live_head_sha
+
+    # Resolve real PR metadata from GitHub when triggering without mock sample_diff
+    is_placeholder_sha = (
+        len(resolved_head_sha) < 20
+        or len(set(resolved_head_sha)) <= 2
+        or len(set(resolved_base_sha)) <= 2
+    )
+    if req.sample_diff is None and "/" in req.repository_id:
+        pr_info = await github_client.get_pull_request(req.repository_id, req.pr_number)
+        if pr_info:
+            if is_placeholder_sha:
+                resolved_base_sha = pr_info.get("base_sha") or resolved_base_sha
+                resolved_head_sha = pr_info.get("head_sha") or resolved_head_sha
+            if not resolved_clone_url:
+                resolved_clone_url = pr_info.get("clone_url") or f"https://github.com/{req.repository_id}.git"
+            if not resolved_live_head:
+                resolved_live_head = pr_info.get("head_sha")
+        elif not resolved_clone_url and not is_placeholder_sha:
+            resolved_clone_url = f"https://github.com/{req.repository_id}.git"
+
     run = await sha_service.issue_contract(
         db=db,
         repository_id=req.repository_id,
         pr_number=req.pr_number,
-        base_sha=req.base_sha,
-        head_sha=req.head_sha,
+        base_sha=resolved_base_sha,
+        head_sha=resolved_head_sha,
         priority=req.priority,
     )
 
@@ -471,18 +589,21 @@ async def trigger_run_endpoint(
         "analysis_id": run.id,
         "repository_id": req.repository_id,
         "pr_number": req.pr_number,
-        "base_sha": req.base_sha,
-        "head_sha": req.head_sha,
+        "base_sha": resolved_base_sha,
+        "head_sha": resolved_head_sha,
         "priority": req.priority,
-        "clone_url": req.clone_url or "",
-        "live_head_sha": req.live_head_sha or req.head_sha,
+        "clone_url": resolved_clone_url,
+        "live_head_sha": resolved_live_head or resolved_head_sha,
         "sample_diff": req.sample_diff,
         "changed_files": req.changed_files or ["app.py"],
     }
 
     # Execute processor directly for end-to-end testing
-    result = await processor.process_analysis_run(db, job_data)
-    return result
+    try:
+        result = await processor.process_analysis_run(db, job_data)
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {exc}") from exc
 
 
 @app.get("/api/v1/runs/{analysis_id}")
